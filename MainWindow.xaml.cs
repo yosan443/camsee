@@ -1,0 +1,903 @@
+﻿using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Navigation;
+using System.Collections.ObjectModel;
+using System.Net.Http;
+using Xabe.FFmpeg;
+using System.Threading.Tasks;
+using System.Xml.Linq;
+using System.IO;
+using LibVLCSharp.Shared;
+using System.Net.Sockets;
+using System.Threading;
+
+namespace Camsee;
+
+public class Camera
+{
+    public string? Ip { get; set; }
+    public string? User { get; set; }
+    public string? Password { get; set; }
+    public string? Status { get; set; }
+    // 表示用 RTSP URL
+    public string? DisplayRtspUrl { get; set; }
+    // 録画用 RTSP URL（表示と異なる場合がある）
+    public string? RecordRtspUrl { get; set; }
+    public string? Nickname { get; set; }
+}
+
+// シンプルなアスペクト比コンテナ（子を指定したアスペクト比に合わせて測定・配置する）
+public class AspectRatioContainer : Decorator
+{
+    public double AspectRatio { get; set; } = 16.0 / 9.0; // width / height
+
+    protected override Size MeasureOverride(Size constraint)
+    {
+        if (Child == null) return new Size();
+
+        double maxW = constraint.Width;
+        double maxH = constraint.Height;
+        if (double.IsInfinity(maxW) && double.IsInfinity(maxH))
+        {
+            // 無制限なら標準サイズを使う
+            maxW = 320;
+            maxH = maxW / AspectRatio;
+        }
+
+        // 幅優先でサイズを決定し、高さはアスペクト比から算出
+        double w = maxW;
+        double h = w / AspectRatio;
+        if (h > maxH)
+        {
+            h = maxH;
+            w = h * AspectRatio;
+        }
+
+        var desired = new Size(w, h);
+        Child.Measure(desired);
+        return desired;
+    }
+
+    protected override Size ArrangeOverride(Size arrangeSize)
+    {
+        if (Child == null) return arrangeSize;
+
+        double containerW = arrangeSize.Width;
+        double containerH = arrangeSize.Height;
+        double targetW = containerW;
+        double targetH = targetW / AspectRatio;
+        if (targetH > containerH)
+        {
+            targetH = containerH;
+            targetW = targetH * AspectRatio;
+        }
+
+        double offsetX = (containerW - targetW) / 2;
+        double offsetY = (containerH - targetH) / 2;
+
+        var rect = new Rect(offsetX, offsetY, targetW, targetH);
+        Child.Arrange(rect);
+        return arrangeSize;
+    }
+}
+
+/// <summary>
+/// Interaction logic for MainWindow.xaml
+/// </summary>
+public partial class MainWindow : Window
+{
+    public ObservableCollection<Camera> Cameras { get; set; } = new();
+    private LibVLC? _libVLC;
+    // MediaPlayer / Media を保持して GC を防ぐ
+    private readonly System.Collections.Generic.List<LibVLCSharp.Shared.MediaPlayer> _mediaPlayers = new();
+    private readonly System.Collections.Generic.List<LibVLCSharp.Shared.Media> _medias = new();
+    // Camera -> VideoView マップ
+    private readonly System.Collections.Generic.Dictionary<Camera, LibVLCSharp.WPF.VideoView> _videoViews = new();
+    // 録画用のキャンセルトークン（カメラごと）
+    private readonly System.Collections.Generic.Dictionary<Camera, System.Threading.CancellationTokenSource> _recordingCts = new();
+    // 全カメラ同時録画コーディネータ用 CTS
+    private System.Threading.CancellationTokenSource? _globalRecordingCts;
+    // 表示モード用タイマー
+    private System.Windows.Threading.DispatcherTimer? _modeTimer;
+    private int _modeIndex = 0; // 0: 1.5台グリッド, 1-5: individual camera 1..5
+    
+    // 録画ディレクトリの設定（ソースコード側で変更可能）
+    // 以下のいずれかの方法で設定できます：
+    // 1) 絶対パス: @"C:\CameraRecordings"
+    // 2) ユーザーフォルダ基準: Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "CameraRecordings")
+    // 3) 相対パス: "recordings"
+    private readonly string _recordingsBaseDirectory = @"D:\監視カメラ";
+    public MainWindow()
+    {
+        InitializeComponent();
+    // 表示はカメラ画面のみ。カメラリスト等の UI は削除済み
+    // ニックネームオーバーレイを最前面にし、マウスイベントを透過する
+    try
+    {
+        if (NicknameOverlay != null)
+        {
+            Panel.SetZIndex(NicknameOverlay, 10000);
+            NicknameOverlay.IsHitTestVisible = false;
+            NicknameOverlay.Visibility = Visibility.Collapsed; // 初期は非表示
+        }
+    }
+    catch { }
+        // HW最適化（N100/16GB向け：プロセス優先度高）
+        System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.High;
+        
+        // 録画ディレクトリの検証
+        ValidateRecordingDirectory();
+        
+        // 非同期で外部ライブラリを初期化し、その後カメラを自動初期化
+        _ = InitializeAndAutoConnectAsync();
+        this.Closing += MainWindow_Closing;
+    }
+
+    private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        try
+        {
+            foreach (var kv in _recordingCts.Values)
+            {
+                try { kv.Cancel(); } catch { }
+            }
+            _recordingCts.Clear();
+            try { _globalRecordingCts?.Cancel(); } catch { }
+        }
+        catch { }
+    }
+    private async Task InitializeAndAutoConnectAsync()
+    {
+        try
+        {
+            Core.Initialize();
+            _libVLC = new LibVLC();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"LibVLC init error: {ex}");
+            MessageBox.Show($"LibVLC 初期化エラー: {ex.Message}");
+        }
+
+        // 起動時に ffmpeg が利用可能かチェックし、無ければユーザーに通知
+        try
+        {
+            if (!IsFfmpegAvailable())
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    MessageBox.Show("ffmpeg が PATH 上に見つかりません。録画には ffmpeg が必要です。\n\nffmpeg を入手するには https://ffmpeg.org/download.html を参照し、Windows 用のバイナリをダウンロードして PATH に追加するか、実行ファイルをこのアプリケーションと同じフォルダに置いてください。", "ffmpeg 未検出", MessageBoxButton.OK, MessageBoxImage.Warning);
+                });
+            }
+        }
+        catch { }
+
+        // ソースコード側でカメラ5台を定義（サンプル。実際の IP/ユーザー/パスワードに置き換えてください）
+        var predefined = new[]
+        {
+            new Camera { Ip = "192.168.2.101", User = "yoshimi", Password = "443865", Status = "未接続", Nickname = "サンルーム" },
+            new Camera { Ip = "192.168.2.102", User = "yoshimi", Password = "443865", Status = "未接続", Nickname = "乾燥場" },
+            new Camera { Ip = "192.168.2.103", User = "yoshimi", Password = "443865", Status = "未接続", Nickname = "勝手口" },
+            new Camera { Ip = "192.168.2.104", User = "yoshimi", Password = "443865", Status = "未接続", Nickname = "車" },
+            new Camera { Ip = "192.168.2.105", User = "yoshimi", Password = "443865", Status = "未接続", Nickname = "みそべや" }
+        };
+
+    foreach (var cam in predefined)
+        {
+            Cameras.Add(cam);
+            // 非同期に RTSP URL を構築して再生を試みる
+            _ = Task.Run(async () =>
+            {
+                await GetRtspUrl(cam);
+                if (!string.IsNullOrEmpty(cam.DisplayRtspUrl))
+                {
+                    var ok = await CheckRtspTcpAsync(cam.DisplayRtspUrl, 2000);
+                    if (!ok)
+                    {
+                        cam.Status = "接続不可 (ポート)";
+                        System.Diagnostics.Debug.WriteLine($"RTSP host not reachable: {cam.DisplayRtspUrl}");
+                        return;
+                    }
+
+                    cam.Status = "接続";
+                    Dispatcher.Invoke(() =>
+                    {
+                        AddVideoElement(cam);
+                        ArrangeViews();
+                    });
+                    // 録画ループを起動（重複しないように管理）
+                    try
+                    {
+                        lock (_recordingCts)
+                        {
+                            if (!_recordingCts.ContainsKey(cam))
+                            {
+                                var cts = new CancellationTokenSource();
+                                _recordingCts[cam] = cts;
+                                _ = Task.Run(() => RecordingLoopAsync(cam, cts.Token));
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"Start recording loop error: {ex}");
+                    }
+                }
+                else
+                {
+                    cam.Status = "失敗";
+                }
+            });
+        }
+    // 全カメラ同時録画のコーディネータを開始（起動後すぐに開始して、接続済みだけ録画）
+    _ = Task.Run(() => StartGlobalRecordingCoordinator());
+        // タイマー開始（10秒ごとに表示切替）
+        Dispatcher.Invoke(() =>
+        {
+            _modeTimer = new System.Windows.Threading.DispatcherTimer();
+            _modeTimer.Interval = TimeSpan.FromSeconds(10);
+            _modeTimer.Tick += (s, e) =>
+            {
+                try
+                {
+                    _modeIndex = (_modeIndex + 1) % 6; // 0..5
+                    ArrangeViews();
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Mode timer tick error: {ex}");
+                    // 例外が発生してもタイマーを止めず、次回も走るようにする
+                    try { if (_modeTimer != null && !_modeTimer.IsEnabled) _modeTimer.Start(); } catch { }
+                }
+            };
+            _modeTimer.Start();
+        });
+    }
+
+    // 全カメラ同時に分境界で録画を開始するコーディネータ
+    private async Task StartGlobalRecordingCoordinator()
+    {
+        // グローバル CTS
+        _globalRecordingCts = new CancellationTokenSource();
+        var token = _globalRecordingCts.Token;
+
+        // まず次の分の境界まで待つ（例: 12:34:XX -> 次の 12:35:00 まで待機）
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var now = DateTime.Now;
+                var next = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, 0).AddMinutes(1);
+                var wait = next - now;
+                if (wait.TotalMilliseconds > 0)
+                {
+                    try { await Task.Delay(wait, token); } catch { }
+                }
+
+                if (token.IsCancellationRequested) break;
+
+                // 分境界で全カメラの録画セグメントを同時に1分分開始
+                System.Diagnostics.Debug.WriteLine($"Starting synchronized segment at {DateTime.Now}");
+                var cams = new System.Collections.Generic.List<Camera>(Cameras);
+                foreach (var cam in cams)
+                {
+                    // 録画は接続済みで録画用URLが存在するカメラのみ開始する
+                    if (string.IsNullOrEmpty(cam.RecordRtspUrl) || cam.Status != "接続")
+                    {
+                        System.Diagnostics.Debug.WriteLine($"Skipping camera for sync start (not ready): {cam.Ip} status={cam.Status} url={(cam.RecordRtspUrl==null?"<null>":"<set>")}");
+                        continue;
+                    }
+                    // 既にカメラ用CTS があればキャンセルして新規に作り直す
+                    lock (_recordingCts)
+                    {
+                        try { if (_recordingCts.ContainsKey(cam)) { _recordingCts[cam].Cancel(); _recordingCts.Remove(cam); } } catch { }
+                        var cts = new CancellationTokenSource();
+                        _recordingCts[cam] = cts;
+                        // Start single segment recording task (1 minute)
+                        _ = Task.Run(() => RecordingSegmentOnceAsync(cam, cts.Token));
+                    }
+                }
+                // セグメント間は次の分まで待機
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Global recording coordinator error: {ex}");
+        }
+    }
+
+    // 単一セグメント（1分）だけ録画するヘルパー
+    private async Task RecordingSegmentOnceAsync(Camera camera, CancellationToken token)
+    {
+        try
+        {
+            // 出力ファイルは分開始時刻ベース（ニックネーム別フォルダに保存）
+            var folderName = string.IsNullOrEmpty(camera.Nickname) ? camera.Ip ?? "unknown" : camera.Nickname;
+            // ファイルシステムで使用できない文字を除去
+            var safeFolderName = string.Join("_", folderName.Split(System.IO.Path.GetInvalidFileNameChars()));
+            var recordingPath = System.IO.Path.Combine(_recordingsBaseDirectory, safeFolderName);
+            System.Diagnostics.Debug.WriteLine($"[RecordingSegment] Base directory: {_recordingsBaseDirectory}");
+            System.Diagnostics.Debug.WriteLine($"[RecordingSegment] Recording path: {recordingPath}");
+            try
+            {
+                System.IO.Directory.CreateDirectory(recordingPath);
+                System.Diagnostics.Debug.WriteLine($"[RecordingSegment] Directory created successfully: {recordingPath}");
+            }
+            catch (Exception dirEx)
+            {
+                System.Diagnostics.Debug.WriteLine($"[RecordingSegment] Failed to create directory {recordingPath}: {dirEx.Message}");
+                throw;
+            }
+            var start = DateTime.Now;
+            var safeNickname = string.IsNullOrEmpty(camera.Nickname) ? camera.Ip ?? "unknown" : camera.Nickname;
+            var safeName = string.Join("_", safeNickname.Split(System.IO.Path.GetInvalidFileNameChars()));
+            var filename = $"{safeName}_{start:yyyyMMdd_HHmmss}.mp4";
+            var outputFile = System.IO.Path.GetFullPath(System.IO.Path.Combine(recordingPath, filename));
+            System.Diagnostics.Debug.WriteLine($"[RecordingSegment] Output file: {outputFile}");
+
+            bool succeeded = false;
+            // 1) Try stream copy first (可能なら変換なしで保存して再生確認)
+            try
+            {
+                var convCopy = FFmpeg.Conversions.New();
+                convCopy.AddParameter("-rtsp_transport tcp");
+                convCopy.AddParameter($"-i \"{camera.RecordRtspUrl}\"");
+                convCopy.AddParameter("-c copy -f mp4 -movflags frag_keyframe+empty_moov -t 60");
+                convCopy.SetOutput(outputFile);
+                System.Diagnostics.Debug.WriteLine($"[Segment] Start COPY {camera.Ip} -> {outputFile}");
+                await convCopy.Start(token);
+                succeeded = true;
+            }
+            catch (Exception copyEx)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Segment] COPY failed {camera.Ip}: {copyEx}");
+            }
+
+            // 2) HW (QSV) - Intel N100 optimized
+            if (!succeeded)
+            {
+                try
+                {
+                    var convHw = FFmpeg.Conversions.New();
+                    convHw.AddParameter("-hwaccel qsv");
+                    convHw.AddParameter($"-i \"{camera.RecordRtspUrl}\"");
+                    string timestampFilter = "-vf \"drawtext=text='%{localtime:%Y-%m-%d %H:%M:%S}':x=w-tw-10:y=h-th-10:fontsize=36:fontcolor=white:shadowcolor=black:shadowx=2:shadowy=2:box=1:boxcolor=0x000000AA\"";
+                    convHw.AddParameter(timestampFilter);
+                    System.Diagnostics.Debug.WriteLine($"HW: Applying timestamp filter: {timestampFilter}");
+                    // Intel N100 optimized settings with fMP4 format
+                    convHw.AddParameter("-c:v hevc_qsv -preset fast -global_quality 23 -look_ahead 0 -c:a aac -b:a 128k -f mp4 -movflags frag_keyframe+empty_moov -t 60");
+                    convHw.SetOutput(outputFile);
+                    System.Diagnostics.Debug.WriteLine($"[Segment] Start HW (N100 optimized) {camera.Ip} -> {outputFile}");
+                    await convHw.Start(token);
+                    succeeded = true;
+                }
+                catch (Exception hwEx)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[Segment] HW failed {camera.Ip}: {hwEx}");
+                }
+            }
+
+            // 3) SW fallback (libx265) - lightweight preset for Intel N100
+            if (!succeeded)
+            {
+                var convSw = FFmpeg.Conversions.New();
+                convSw.AddParameter($"-i \"{camera.RecordRtspUrl}\"");
+                string timestampFilter = "-vf \"drawtext=text='%{localtime:%Y-%m-%d %H:%M:%S}':x=w-tw-10:y=h-th-10:fontsize=36:fontcolor=white:shadowcolor=black:shadowx=2:shadowy=2:box=1:boxcolor=0x000000AA\"";
+                convSw.AddParameter(timestampFilter);
+                System.Diagnostics.Debug.WriteLine($"SW: Applying timestamp filter: {timestampFilter}");
+                // Intel N100 optimized software encoding with fMP4 format
+                convSw.AddParameter("-c:v libx265 -preset ultrafast -crf 28 -c:a aac -b:a 128k -f mp4 -movflags frag_keyframe+empty_moov -t 60");
+                convSw.SetOutput(outputFile);
+                System.Diagnostics.Debug.WriteLine($"[Segment] Start SW (N100 optimized) {camera.Ip} -> {outputFile}");
+                await convSw.Start(token);
+            }
+
+            // 録画完了後にファイル存在確認
+            if (System.IO.File.Exists(outputFile))
+            {
+                var fileInfo = new System.IO.FileInfo(outputFile);
+                System.Diagnostics.Debug.WriteLine($"[RecordingSegment] File created successfully: {outputFile} (Size: {fileInfo.Length} bytes)");
+            }
+            else
+            {
+                System.Diagnostics.Debug.WriteLine($"[RecordingSegment] WARNING: File not found after recording: {outputFile}");
+            }
+
+            // 録画完了後、フォルダ内のファイル数を管理
+            var mgmtFolderName = string.IsNullOrEmpty(camera.Nickname) ? camera.Ip ?? "unknown" : camera.Nickname;
+            var mgmtSafeFolderName = string.Join("_", mgmtFolderName.Split(System.IO.Path.GetInvalidFileNameChars()));
+            var mgmtRecordingPath = System.IO.Path.Combine(_recordingsBaseDirectory, mgmtSafeFolderName);
+            ManageRecordingFiles(mgmtRecordingPath, 3);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"RecordingSegmentOnceAsync error for {camera.Ip}: {ex}");
+        }
+    }
+    private void UpdateVideoGrid(int columns, int rows)
+    {
+    // 今は ArrangeViews がレイアウト制御を行うため、ここでは ArrangeViews を呼ぶ
+    ArrangeViews();
+    }
+    private async Task<bool> CheckRtspTcpAsync(string rtspUrl, int timeoutMs)
+    {
+        try
+        {
+            var uri = new Uri(rtspUrl);
+            var host = uri.Host;
+            var port = uri.IsDefaultPort ? 554 : uri.Port;
+            using var cts = new CancellationTokenSource(timeoutMs);
+            using var client = new TcpClient();
+            var connectTask = client.ConnectAsync(host, port);
+            var completed = await Task.WhenAny(connectTask, Task.Delay(timeoutMs, cts.Token));
+            if (completed != connectTask) return false;
+            return client.Connected;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+    private bool IsValidIp(string ip)
+    {
+        return !string.IsNullOrEmpty(ip);
+    }
+
+    private bool IsFfmpegAvailable()
+    {
+        try
+        {
+            // 1) Try executing `ffmpeg -version` directly (handles 'ffmpeg' without .exe)
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("ffmpeg", "-version")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using var p = System.Diagnostics.Process.Start(psi);
+                if (p != null)
+                {
+                    var outp = p.StandardOutput.ReadLine();
+                    // allow a small timeout
+                    p.WaitForExit(1000);
+                    if (!string.IsNullOrWhiteSpace(outp)) return true;
+                }
+            }
+            catch { }
+
+            // 2) check local folder for ffmpeg.exe
+            var local = System.IO.Path.Combine(System.AppContext.BaseDirectory, "ffmpeg.exe");
+            if (System.IO.File.Exists(local)) return true;
+
+            // 3) fallback: check PATH entries for ffmpeg(.exe)
+            try
+            {
+                var path = System.Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+                var parts = path.Split(System.IO.Path.PathSeparator);
+                foreach (var p in parts)
+                {
+                    try
+                    {
+                        var candidate = System.IO.Path.Combine(p.Trim(), "ffmpeg.exe");
+                        if (System.IO.File.Exists(candidate)) return true;
+                        candidate = System.IO.Path.Combine(p.Trim(), "ffmpeg");
+                        if (System.IO.File.Exists(candidate)) return true;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            return false;
+        }
+        catch { return false; }
+    }
+    // UI 経由のカメラ追加/接続処理は廃止しました（ソースコードで5台を定義します）。
+    private async Task GetRtspUrl(Camera camera)
+    {
+        // プロトタイプのため簡易実装。標準ONVIF RTSP URLを構築
+        var durl = $"rtsp://{camera.User}:{camera.Password}@{camera.Ip}:554/stream2";
+        var rurl = $"rtsp://{camera.User}:{camera.Password}@{camera.Ip}:554/stream1";
+        // 同一の URL を表示用 / 録画用にデフォルトで割り当てる。必要ならここで分岐して別の録画用 URL を設定できる。
+        camera.DisplayRtspUrl = durl;
+        camera.RecordRtspUrl = rurl;
+        await Task.CompletedTask;
+    }
+    private void AddVideoElement(Camera camera)
+    {
+        try
+        {
+            if (_libVLC == null)
+            {
+                camera.Status = "LibVLC未初期化";
+                System.Diagnostics.Debug.WriteLine("LibVLC is null, skip adding video view");
+                return;
+            }
+
+            var videoView = new LibVLCSharp.WPF.VideoView();
+            var player = new LibVLCSharp.Shared.MediaPlayer(_libVLC);
+            videoView.MediaPlayer = player;
+
+            if (!string.IsNullOrEmpty(camera.DisplayRtspUrl))
+            {
+                var media = new LibVLCSharp.Shared.Media(_libVLC, camera.DisplayRtspUrl, FromType.FromLocation);
+                // 保持して GC を防ぐ
+                _mediaPlayers.Add(player);
+                _medias.Add(media);
+
+                // サイズ調整: 横/縦を伸縮させる
+                videoView.HorizontalAlignment = HorizontalAlignment.Stretch;
+                videoView.VerticalAlignment = VerticalAlignment.Stretch;
+                videoView.Width = Double.NaN;
+                videoView.Height = Double.NaN;
+
+                // 再生イベントで失敗を検出して状態を更新
+                player.Playing += (s, e) =>
+                {
+                    Dispatcher.Invoke(() => camera.Status = "再生中");
+                };
+                player.EncounteredError += (s, e) =>
+                {
+                    Dispatcher.Invoke(() =>
+                    {
+                        camera.Status = "再生エラー";
+                        MessageBox.Show($"再生エラー: {camera.Ip} のストリームに接続できませんでした。URLと認証情報を確認してください。\n{camera.DisplayRtspUrl}");
+                    });
+                };
+
+                // Play は非同期的に動くが、即時失敗は false を返す
+                var started = player.Play(media);
+                if (!started)
+                {
+                    camera.Status = "再生開始失敗";
+                    System.Diagnostics.Debug.WriteLine($"player.Play returned false for {camera.DisplayRtspUrl}");
+                }
+            }
+            else
+            {
+                camera.Status = "URLなし";
+            }
+
+            // VideoView はまずマップに登録。表示は ArrangeViews が担当
+            _videoViews[camera] = videoView;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Video view error: {ex}");
+            camera.Status = "表示失敗";
+        }
+    }
+
+    private void ArrangeViews()
+    {
+        // モード 0: グリッド（上3/下2中央）
+        if (_modeIndex == 0)
+        {
+            // Grid を構築
+            var grid = new Grid();
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var top = new System.Windows.Controls.Primitives.UniformGrid { Columns = 3 };
+            var bottom = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+
+    for (int i = 0; i < 3 && i < Cameras.Count; i++)
+            {
+                var cam = Cameras[i];
+                if (_videoViews.TryGetValue(cam, out var view))
+                {
+            DetachFromParent(view);
+            var wrapper = new AspectRatioContainer { AspectRatio = 16.0 / 9.0 };
+            wrapper.Child = view;
+            top.Children.Add(wrapper);
+                }
+            }
+        for (int i = 3; i < 5 && i < Cameras.Count; i++)
+            {
+                var cam = Cameras[i];
+                if (_videoViews.TryGetValue(cam, out var view))
+                {
+            DetachFromParent(view);
+            var wrapper = new AspectRatioContainer { AspectRatio = 16.0 / 9.0 };
+            wrapper.Child = view;
+            bottom.Children.Add(wrapper);
+                }
+            }
+
+            Grid.SetRow(top, 0);
+            Grid.SetRow(bottom, 1);
+            grid.Children.Add(top);
+            grid.Children.Add(bottom);
+
+            SingleViewContainer.Content = grid;
+            // グリッド時はニックネームを非表示
+            try { NicknameOverlay.Visibility = Visibility.Collapsed; NicknameOverlay.Text = string.Empty; } catch { }
+        }
+        else
+        {
+            int camIndex = _modeIndex - 1;
+            if (camIndex < 0 || camIndex >= Cameras.Count) return;
+            var cam = Cameras[camIndex];
+            if (!_videoViews.TryGetValue(cam, out var view)) return;
+
+            DetachFromParent(view);
+            // 単画面表示: AspectRatioContainer でラップ
+            var wrapper = new AspectRatioContainer { AspectRatio = 16.0 / 9.0 };
+            wrapper.Child = view;
+            // 古いコンテンツを明示的にクリアしておく
+            SingleViewContainer.Content = null;
+            SingleViewContainer.Content = wrapper;
+            // 単画面時はオーバーレイを表示（最前面は XAML の ZIndex で担保）
+            try { NicknameOverlay.Text = cam.Nickname ?? string.Empty; NicknameOverlay.Visibility = Visibility.Visible; } catch { }
+        }
+    }
+
+    // VisualTree / LogicalTree 上の親から要素を安全に切り離すユーティリティ
+    private void DetachFromParent(FrameworkElement element)
+    {
+        if (element == null) return;
+        try
+        {
+            var parent = element.Parent;
+            if (parent is Panel panel)
+            {
+                if (panel.Children.Contains(element)) panel.Children.Remove(element);
+                return;
+            }
+            if (parent is Decorator decorator)
+            {
+                if (decorator.Child == element) decorator.Child = null;
+                return;
+            }
+            if (parent is ContentControl contentControl)
+            {
+                if (contentControl.Content == element) contentControl.Content = null;
+                return;
+            }
+            // 最終手段: VisualTree の親を探して Panel なら削除を試みる
+            var visualParent = System.Windows.Media.VisualTreeHelper.GetParent(element);
+            if (visualParent is Panel vpanel)
+            {
+                if (vpanel.Children.Contains(element)) vpanel.Children.Remove(element);
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"DetachFromParent error: {ex}");
+        }
+    }
+    private async void SaveAllButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+                foreach (var camera in Cameras)
+                {
+                    // RTSP URL が設定されていれば録画を行う
+                    if (!string.IsNullOrEmpty(camera.RecordRtspUrl))
+                    {
+                        await SaveVideo(camera);
+                    }
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"保存エラー: {ex.Message}");
+        }
+    }
+    private async Task SaveVideo(Camera camera)
+    {
+        try
+        {
+            // ニックネーム別フォルダに保存
+            var folderName = string.IsNullOrEmpty(camera.Nickname) ? camera.Ip ?? "unknown" : camera.Nickname;
+            var safeFolderName = string.Join("_", folderName.Split(System.IO.Path.GetInvalidFileNameChars()));
+            var recordingPath = System.IO.Path.Combine(_recordingsBaseDirectory, safeFolderName);
+            System.Diagnostics.Debug.WriteLine($"[SaveVideo] Base directory: {_recordingsBaseDirectory}");
+            System.Diagnostics.Debug.WriteLine($"[SaveVideo] Recording path: {recordingPath}");
+            try
+            {
+                System.IO.Directory.CreateDirectory(recordingPath);
+                System.Diagnostics.Debug.WriteLine($"[SaveVideo] Directory created successfully: {recordingPath}");
+            }
+            catch (Exception dirEx)
+            {
+                System.Diagnostics.Debug.WriteLine($"[SaveVideo] Failed to create directory {recordingPath}: {dirEx.Message}");
+                throw;
+            }
+            var safeNickname = string.IsNullOrEmpty(camera.Nickname) ? camera.Ip ?? "unknown" : camera.Nickname;
+            var safeName = string.Join("_", safeNickname.Split(System.IO.Path.GetInvalidFileNameChars()));
+            var outputFile = System.IO.Path.GetFullPath(System.IO.Path.Combine(recordingPath, $"{safeName}_{DateTime.Now:yyyyMMdd_HHmmss}.avi"));
+            System.Diagnostics.Debug.WriteLine($"[SaveVideo] Output file: {outputFile}");
+            // Xabe.FFmpeg の Conversions API を安全に使用する
+            var conversion = FFmpeg.Conversions.New();
+            // 入力 URL をクオート
+                conversion.AddParameter($"-i \"{camera.RecordRtspUrl}\"");
+            conversion.AddParameter("-hwaccel qsv -c:v hevc_qsv -f mp4 -movflags frag_keyframe+empty_moov -t 10");
+            conversion.SetOutput(outputFile);
+            await conversion.Start();
+            MessageBox.Show($"保存完了: {outputFile}");
+
+            // 保存完了後、フォルダ内のファイル数を管理
+            ManageRecordingFiles(recordingPath, 3);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"保存失敗: {ex.Message}");
+        }
+    }
+
+    // 録画ループ: 1分ごとに MP4 (H.265 / AAC) を作成する
+    private async Task RecordingLoopAsync(Camera camera, CancellationToken token)
+    {
+        // 簡易なバックオフやエラー処理を行いつつ無限ループで記録
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(camera.RecordRtspUrl))
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), token).ContinueWith(_ => { });
+                    continue;
+                }
+
+                // ニックネーム別フォルダに保存
+                var folderName = string.IsNullOrEmpty(camera.Nickname) ? camera.Ip ?? "unknown" : camera.Nickname;
+                var safeFolderName = string.Join("_", folderName.Split(System.IO.Path.GetInvalidFileNameChars()));
+                var recordingPath = System.IO.Path.Combine(_recordingsBaseDirectory, safeFolderName);
+                System.Diagnostics.Debug.WriteLine($"[RecordingLoop] Recording path: {recordingPath}");
+                try
+                {
+                    System.IO.Directory.CreateDirectory(recordingPath);
+                }
+                catch (Exception dirEx)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[RecordingLoop] Failed to create directory {recordingPath}: {dirEx.Message}");
+                    await Task.Delay(TimeSpan.FromSeconds(5), token).ContinueWith(_ => { });
+                    continue;
+                }
+                var safeNickname = string.IsNullOrEmpty(camera.Nickname) ? camera.Ip ?? "unknown" : camera.Nickname;
+                var safeName = string.Join("_", safeNickname.Split(System.IO.Path.GetInvalidFileNameChars()));
+                var filename = $"{safeName}_{DateTime.Now:yyyyMMdd_HHmmss}.mp4";
+                var outputFile = System.IO.Path.GetFullPath(System.IO.Path.Combine(recordingPath, filename));
+                System.Diagnostics.Debug.WriteLine($"[RecordingLoop] Output file: {outputFile}");
+
+                // まずハードウェア支援（QSV）で試す。失敗したらソフトウェア(libx265)にフォールバックする。
+                bool succeeded = false;
+                // Try hardware QSV with optimized settings for Intel N100
+                try
+                {
+                    var convHw = FFmpeg.Conversions.New();
+                    convHw.AddParameter("-hwaccel qsv");
+                    convHw.AddParameter($"-i \"{camera.RecordRtspUrl}\"");
+                    // Intel N100 optimized settings with fMP4 format
+                    convHw.AddParameter("-c:v hevc_qsv -preset fast -global_quality 23 -look_ahead 0 -c:a aac -b:a 128k -f mp4 -movflags frag_keyframe+empty_moov -t 60");
+                    convHw.SetOutput(outputFile);
+                    System.Diagnostics.Debug.WriteLine($"Start HW recording (N100 optimized) for {camera.Ip} -> {outputFile}");
+                    await convHw.Start(token);
+                    succeeded = true;
+                }
+                catch (Exception hwEx)
+                {
+                    System.Diagnostics.Debug.WriteLine($"HW recording failed for {camera.Ip}: {hwEx}");
+                }
+
+                if (!succeeded)
+                {
+                    // ソフトウェアエンコードで再試行
+                    try
+                    {
+                        var convSw = FFmpeg.Conversions.New();
+                        convSw.AddParameter($"-i \"{camera.RecordRtspUrl}\"");
+                        // Intel N100 optimized software encoding with fMP4 format
+                        convSw.AddParameter("-c:v libx265 -preset ultrafast -crf 28 -c:a aac -b:a 128k -f mp4 -movflags frag_keyframe+empty_moov -t 60");
+                        convSw.SetOutput(outputFile);
+                        System.Diagnostics.Debug.WriteLine($"Start SW recording (N100 optimized) for {camera.Ip} -> {outputFile}");
+                        await convSw.Start(token);
+                        succeeded = true;
+                    }
+                    catch (Exception swEx)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"SW recording failed for {camera.Ip}: {swEx}");
+                        // エラー時は短い待ちで再試行ループへ
+                        try { await Task.Delay(TimeSpan.FromSeconds(5), token).ContinueWith(_ => { }); } catch { }
+                    }
+                }
+
+                // 録画完了後、フォルダ内のファイル数を管理
+                if (succeeded)
+                {
+                    ManageRecordingFiles(recordingPath, 3);
+                }
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Recording error for {camera.Ip}: {ex}");
+                // 失敗したら少し待って再試行
+                try { await Task.Delay(TimeSpan.FromSeconds(5), token).ContinueWith(_ => { }); } catch { }
+            }
+        }
+    }
+
+    // 録画ディレクトリの妥当性を検証し、必要に応じて作成する
+    private void ValidateRecordingDirectory()
+    {
+        try
+        {
+            System.Diagnostics.Debug.WriteLine($"[Directory Validation] Configured recording directory: {_recordingsBaseDirectory}");
+            
+            // 絶対パスに変換
+            var fullPath = System.IO.Path.GetFullPath(_recordingsBaseDirectory);
+            System.Diagnostics.Debug.WriteLine($"[Directory Validation] Full path: {fullPath}");
+            
+            // ディレクトリの作成を試行
+            System.IO.Directory.CreateDirectory(fullPath);
+            System.Diagnostics.Debug.WriteLine($"[Directory Validation] Recording directory is ready: {fullPath}");
+            
+            // 書き込み権限のテスト
+            var testFile = System.IO.Path.Combine(fullPath, "test_write_permission.tmp");
+            try
+            {
+                System.IO.File.WriteAllText(testFile, "test");
+                System.IO.File.Delete(testFile);
+                System.Diagnostics.Debug.WriteLine($"[Directory Validation] Write permission confirmed");
+            }
+            catch (Exception writeEx)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Directory Validation] Write permission test failed: {writeEx.Message}");
+                MessageBox.Show($"録画ディレクトリへの書き込み権限がありません: {fullPath}\n\n別のディレクトリを設定するか、管理者権限で実行してください。", 
+                    "権限エラー", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Directory Validation] Failed to validate recording directory: {ex.Message}");
+            MessageBox.Show($"録画ディレクトリの設定に問題があります: {_recordingsBaseDirectory}\n\nエラー: {ex.Message}\n\n設定を確認してください。", 
+                "ディレクトリエラー", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    // フォルダ内のファイル数を制限し、古いファイルを削除するヘルパー
+    private void ManageRecordingFiles(string folderPath, int maxFiles = 3)
+    {
+        try
+        {
+            if (!System.IO.Directory.Exists(folderPath)) return;
+
+            var files = System.IO.Directory.GetFiles(folderPath, "*.mp4")
+                .Select(f => new System.IO.FileInfo(f))
+                .OrderByDescending(f => f.CreationTime)
+                .ToArray();
+
+            // maxFiles を超える古いファイルを削除
+            if (files.Length > maxFiles)
+            {
+                var filesToDelete = files.Skip(maxFiles);
+                foreach (var file in filesToDelete)
+                {
+                    try
+                    {
+                        file.Delete();
+                        System.Diagnostics.Debug.WriteLine($"Deleted old recording: {file.Name}");
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"Failed to delete {file.Name}: {ex.Message}");
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"ManageRecordingFiles error: {ex}");
+        }
+    }
+}

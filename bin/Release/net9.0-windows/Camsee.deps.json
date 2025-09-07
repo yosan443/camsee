@@ -1,0 +1,84 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v9.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v9.0": {
+      "Camsee/1.0.0": {
+        "dependencies": {
+          "LibVLCSharp.WPF": "3.8.5",
+          "VideoLAN.LibVLC.Windows": "3.0.20",
+          "Xabe.FFmpeg": "6.0.2"
+        },
+        "runtime": {
+          "Camsee.dll": {}
+        }
+      },
+      "LibVLCSharp/3.8.5": {
+        "runtime": {
+          "lib/net6.0/LibVLCSharp.dll": {
+            "assemblyVersion": "3.8.5.0",
+            "fileVersion": "3.8.5.0"
+          }
+        }
+      },
+      "LibVLCSharp.WPF/3.8.5": {
+        "dependencies": {
+          "LibVLCSharp": "3.8.5"
+        },
+        "runtime": {
+          "lib/net6.0-windows7.0/LibVLCSharp.WPF.dll": {
+            "assemblyVersion": "3.8.5.0",
+            "fileVersion": "3.8.5.0"
+          }
+        }
+      },
+      "VideoLAN.LibVLC.Windows/3.0.20": {},
+      "Xabe.FFmpeg/6.0.2": {
+        "runtime": {
+          "lib/netstandard2.0/Xabe.FFmpeg.dll": {
+            "assemblyVersion": "6.0.2.0",
+            "fileVersion": "6.0.2.0"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "Camsee/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "LibVLCSharp/3.8.5": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-dO8YNU5La0wtUM7mUs+V5PBXF9bDTZ5jW+YB2u4cdq633Q+tHAX2HyJrUVaDhH2VvdPVFDghbKfH/GdvHdya6g==",
+      "path": "libvlcsharp/3.8.5",
+      "hashPath": "libvlcsharp.3.8.5.nupkg.sha512"
+    },
+    "LibVLCSharp.WPF/3.8.5": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-R+Z+X3IcwgyTUNKL5LtoPSNHH17+sP0KnRbwUY96lWYxk6xq0yBaI0CU4FlF0g7Dn3b4w+RGj0VqkeRZ2+lN4w==",
+      "path": "libvlcsharp.wpf/3.8.5",
+      "hashPath": "libvlcsharp.wpf.3.8.5.nupkg.sha512"
+    },
+    "VideoLAN.LibVLC.Windows/3.0.20": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-ahujCn2kTPJSLEpwXu2BHIyv9Ke/iahd367hFwMMHSP9UkSOYC5QekOGFrSxKz22yZP67arcfCgNgDIcV31DpQ==",
+      "path": "videolan.libvlc.windows/3.0.20",
+      "hashPath": "videolan.libvlc.windows.3.0.20.nupkg.sha512"
+    },
+    "Xabe.FFmpeg/6.0.2": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-82rhJD6NRXJ71g+Spk3gLINUmoNK3AGmUDCIUSOqR7wW1Z1JHMpkg3RTxeg4Hw7cEaQvuBePCrz4CvPQeNzjLA==",
+      "path": "xabe.ffmpeg/6.0.2",
+      "hashPath": "xabe.ffmpeg.6.0.2.nupkg.sha512"
+    }
+  }
+}

@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("Camsee")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+ca28078b1797b771da5204908ddfafab7f152e56")]
 [assembly: System.Reflection.AssemblyProductAttribute("Camsee")]
 [assembly: System.Reflection.AssemblyTitleAttribute("Camsee")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

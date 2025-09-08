@@ -16,6 +16,14 @@
             Panel.ZIndex="10000" IsHitTestVisible="False" Visibility="Collapsed">
       <TextBlock x:Name="NicknameOverlay" Foreground="Black" FontSize="14" FontWeight="Bold" />
     </Border>
+    <!-- 設定アイコン（右上） -->
+    <Button x:Name="SettingsButton" HorizontalAlignment="Right" VerticalAlignment="Top" 
+            Margin="10" Width="40" Height="40" 
+            Background="#80FF0000" BorderBrush="Red" BorderThickness="2" 
+            Panel.ZIndex="99999" Click="SettingsButton_Click"
+            ToolTip="設定">
+      <TextBlock Text="⚙" FontSize="20" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Button>
   </Grid>
     </Grid>
 </Window>

@@ -941,7 +941,9 @@ C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\project
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\bin\Release\net9.0-windows\LibVLCSharp.WPF.dll
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\bin\Release\net9.0-windows\Xabe.FFmpeg.dll
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\Camsee.csproj.AssemblyReference.cache
+C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\SettingsWindow.baml
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\MainWindow.g.cs
+C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\SettingsWindow.g.cs
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\App.g.cs
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\Camsee_Content.g.cs
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\Camsee_MarkupCompile.cache
@@ -952,6 +954,7 @@ C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\project
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\Camsee.AssemblyInfoInputs.cache
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\Camsee.AssemblyInfo.cs
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\Camsee.csproj.CoreCompileInputs.cache
+C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\Camsee.sourcelink.json
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\Camsee.csproj.Up2Date
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\Camsee.dll
 C:\Users\kamik\OneDrive - Tokyo University of Agriculture and Technology\projects\camsee\obj\Release\net9.0-windows\refint\Camsee.dll

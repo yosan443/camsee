@@ -112,10 +112,10 @@ public partial class MainWindow : Window
     private string _recordingsBaseDirectory = @"C:\Users\kamik\Downloads\CameraRecordings";
     private int _maxFilesPerFolder = 3;
     
-    // Intel N100 + 16GB RAM最適化設定
-    private const int MaxConcurrentThreads = 6; // 4コア+余裕を持たせて6スレッド
-    private const int MemoryBufferSizeMB = 512; // 大容量メモリバッファ（512MB）
-    private const int PreallocationSizeMB = 1024; // 事前割り当てメモリ（1GB）
+    // Intel N100 CPU使用率軽減設定
+    private const int MaxConcurrentThreads = 2; // 4コア→2スレッドに削減してCPU負荷軽減
+    private const int MemoryBufferSizeMB = 128; // 512MB→128MBに削減
+    private const int PreallocationSizeMB = 256; // 1GB→256MBに削減
     public MainWindow()
     {
         InitializeComponent();
@@ -138,12 +138,6 @@ public partial class MainWindow : Window
         }
     }
     catch { }
-        // Intel N100向けマルチスレッド・パフォーマンス最適化（4コア4スレッド）
-        System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.High;
-        
-        // スレッドプール最適化（Intel N100の4コア4スレッド活用）
-        ThreadPool.SetMinThreads(4, 4);   // Worker threads, I/O completion threads
-        ThreadPool.SetMaxThreads(8, 8);   // 最大スレッド数（物理コア数の2倍程度）
         
         // GC最適化（メモリ効率向上）
         System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
@@ -178,34 +172,34 @@ public partial class MainWindow : Window
         }
     }
 
-    // Intel N100 + 16GB RAM環境向け最適化
+    // Intel N100 CPU負荷軽減最適化
     private void OptimizeForIntelN100With16GB()
     {
         try
         {
-            // ThreadPool設定: 4コア4スレッドに最適化、メモリ豊富な環境向け
-            ThreadPool.SetMinThreads(MaxConcurrentThreads, MaxConcurrentThreads);
-            ThreadPool.SetMaxThreads(MaxConcurrentThreads * 2, MaxConcurrentThreads * 2);
+            // ThreadPool設定: CPU負荷軽減のため大幅に削減
+            ThreadPool.SetMinThreads(MaxConcurrentThreads, MaxConcurrentThreads); // 2, 2
+            ThreadPool.SetMaxThreads(MaxConcurrentThreads + 1, MaxConcurrentThreads + 1); // 3, 3
             
-            // .NET GC設定: 大容量メモリ活用
+            // .NET GC設定: CPU負荷軽減
             System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
             
-            // 事前メモリ割り当て（1GB）: メモリ断片化防止
+            // 事前メモリ割り当て（256MB）: 軽量化
             var preallocation = new byte[PreallocationSizeMB * 1024 * 1024];
             System.Array.Clear(preallocation, 0, preallocation.Length);
             preallocation = null; // GCに委ねる
             
-            // プロセス優先度を少し上げる（CPU効率向上）
+            // プロセス優先度を通常に設定（CPU負荷軽減）
             try
             {
-                System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.AboveNormal;
+                System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.Normal;
             }
             catch { /* 管理者権限が必要な場合は無視 */ }
             
-            System.Diagnostics.Debug.WriteLine($"Intel N100 + 16GB optimization applied:");
-            System.Diagnostics.Debug.WriteLine($"  - ThreadPool: Min={MaxConcurrentThreads}, Max={MaxConcurrentThreads * 2}");
+            System.Diagnostics.Debug.WriteLine($"Intel N100 CPU負荷軽減最適化適用:");
+            System.Diagnostics.Debug.WriteLine($"  - ThreadPool: Min={MaxConcurrentThreads}, Max={MaxConcurrentThreads + 1}");
             System.Diagnostics.Debug.WriteLine($"  - Memory buffer: {MemoryBufferSizeMB}MB, Preallocation: {PreallocationSizeMB}MB");
-            System.Diagnostics.Debug.WriteLine($"  - GC Mode: SustainedLowLatency + LargeObjectHeapCompaction");
+            System.Diagnostics.Debug.WriteLine($"  - Priority: Normal, GC: SustainedLowLatency");
         }
         catch (Exception ex)
         {
@@ -334,11 +328,11 @@ public partial class MainWindow : Window
         await Task.WhenAll(initTasks);
     // 全カメラ同時録画のコーディネータを開始（起動後すぐに開始して、接続済みだけ録画）
     _ = Task.Run(() => StartGlobalRecordingCoordinator());
-        // タイマー開始（10秒ごとに表示切替）
+        // タイマー開始（30秒ごとに表示切替：CPU負荷軽減）
         Dispatcher.Invoke(() =>
         {
             _modeTimer = new System.Windows.Threading.DispatcherTimer();
-            _modeTimer.Interval = TimeSpan.FromSeconds(10);
+            _modeTimer.Interval = TimeSpan.FromSeconds(30); // 10秒→30秒に変更
             _modeTimer.Tick += (s, e) =>
             {
                 try
@@ -365,7 +359,7 @@ public partial class MainWindow : Window
     {
         _currentDate = DateTime.Now.Date;
         _dateChangeTimer = new System.Windows.Threading.DispatcherTimer();
-        _dateChangeTimer.Interval = TimeSpan.FromMinutes(1); // 1分ごとにチェック
+        _dateChangeTimer.Interval = TimeSpan.FromMinutes(5); // 1分→5分ごとにチェック（CPU負荷軽減）
         _dateChangeTimer.Tick += (s, e) =>
         {
             try
@@ -586,22 +580,8 @@ public partial class MainWindow : Window
                 catch (Exception hwEx)
                 {
                     System.Diagnostics.Debug.WriteLine($"[Segment] HW failed {camera.Ip}: {hwEx}");
+                    // ハードウェアエンコードが失敗した場合、このセグメントは失敗として記録
                 }
-            }
-
-            // 3) SW fallback (libx265) - lightweight preset for Intel N100
-            if (!succeeded)
-            {
-                var convSw = FFmpeg.Conversions.New();
-                convSw.AddParameter($"-i \"{camera.RecordRtspUrl}\"");
-                string timestampFilter = "-vf \"drawtext=text='%{localtime:%Y-%m-%d %H:%M:%S}':x=w-tw-10:y=h-th-10:fontsize=36:fontcolor=white:shadowcolor=black:shadowx=2:shadowy=2:box=1:boxcolor=0x000000AA\"";
-                convSw.AddParameter(timestampFilter);
-                System.Diagnostics.Debug.WriteLine($"SW: Applying timestamp filter: {timestampFilter}");
-                // Intel N100 optimized software encoding with fMP4 format (unlimited duration)
-                convSw.AddParameter("-c:v libx265 -preset ultrafast -crf 28 -c:a aac -b:a 128k -f mp4 -movflags frag_keyframe+empty_moov");
-                convSw.SetOutput(outputFile);
-                System.Diagnostics.Debug.WriteLine($"[Segment] Start SW (N100 optimized) {camera.Ip} -> {outputFile}");
-                await convSw.Start(token);
             }
 
             // 録画完了後にファイル存在確認
@@ -982,7 +962,7 @@ public partial class MainWindow : Window
                 var outputFile = System.IO.Path.GetFullPath(System.IO.Path.Combine(recordingPath, filename));
                 System.Diagnostics.Debug.WriteLine($"[RecordingLoop] Output file: {outputFile}");
 
-                // まずハードウェア支援（QSV）で試す。失敗したらソフトウェア(libx265)にフォールバックする。
+                // Intel QSV ハードウェアエンコード専用（ソフトウェアフォールバックなし）
                 bool succeeded = false;
                 // Try hardware QSV with optimized settings for Intel N100
                 try
@@ -991,16 +971,16 @@ public partial class MainWindow : Window
                     convHw.AddParameter("-hwaccel qsv");
                     convHw.AddParameter($"-i \"{camera.RecordRtspUrl}\"");
                     
-                    // Intel N100 + 16GB RAM最適化: 大容量メモリバッファでCPU/GPU負担軽減
-                    convHw.AddParameter($"-bufsize {MemoryBufferSizeMB}M");          // 512MB出力バッファ
-                    convHw.AddParameter("-probesize 100M");                         // 100MB解析バッファ
-                    convHw.AddParameter("-analyzeduration 10000000");               // 10秒解析時間
-                    convHw.AddParameter("-thread_queue_size 1024");                 // 大きなキューサイズ
+                    // Intel N100 + 16GB RAM最適化: CPU負荷軽減設定
+                    convHw.AddParameter($"-bufsize {MemoryBufferSizeMB}M");          // 128MB出力バッファ
+                    convHw.AddParameter("-probesize 32M");                          // 32MB解析バッファ（軽量化）
+                    convHw.AddParameter("-analyzeduration 5000000");                // 5秒解析時間（軽量化）
+                    convHw.AddParameter("-thread_queue_size 256");                  // キューサイズ削減
                     
-                    // Intel N100 QSV最適化設定
-                    convHw.AddParameter("-c:v hevc_qsv -preset fast -global_quality 23 -look_ahead 0 -c:a aac -b:a 128k -f mp4 -movflags frag_keyframe+empty_moov");
+                    // Intel N100 QSV軽量化設定
+                    convHw.AddParameter("-c:v hevc_qsv -preset veryfast -global_quality 25 -look_ahead 0 -c:a aac -b:a 96k -f mp4 -movflags frag_keyframe+empty_moov");
                     convHw.SetOutput(outputFile);
-                    System.Diagnostics.Debug.WriteLine($"Start HW recording (N100+16GB optimized) for {camera.Ip} -> {outputFile}");
+                    System.Diagnostics.Debug.WriteLine($"Start HW recording (N100 CPU軽量化) for {camera.Ip} -> {outputFile}");
                     await convHw.Start(token);
                     succeeded = true;
                 }
@@ -1012,41 +992,8 @@ public partial class MainWindow : Window
                 catch (Exception hwEx)
                 {
                     System.Diagnostics.Debug.WriteLine($"HW recording failed for {camera.Ip}: {hwEx}");
-                }
-
-                if (!succeeded)
-                {
-                    // ソフトウェアエンコードで再試行
-                    try
-                    {
-                        var convSw = FFmpeg.Conversions.New();
-                        convSw.AddParameter($"-i \"{camera.RecordRtspUrl}\"");
-                        
-                        // Intel N100 + 16GB RAM最適化: ソフトウェアエンコード用大容量バッファ
-                        convSw.AddParameter($"-bufsize {MemoryBufferSizeMB}M");      // 512MB出力バッファ
-                        convSw.AddParameter("-probesize 100M");                     // 100MB解析バッファ
-                        convSw.AddParameter("-analyzeduration 10000000");           // 10秒解析時間
-                        convSw.AddParameter("-thread_queue_size 1024");             // 大きなキューサイズ
-                        convSw.AddParameter("-threads 4");                          // 4コア最大活用
-                        
-                        // Intel N100 ソフトウェアエンコード最適化
-                        convSw.AddParameter("-c:v libx265 -preset ultrafast -crf 28 -c:a aac -b:a 128k -f mp4 -movflags frag_keyframe+empty_moov");
-                        convSw.SetOutput(outputFile);
-                        System.Diagnostics.Debug.WriteLine($"Start SW recording (N100+16GB optimized) for {camera.Ip} -> {outputFile}");
-                        await convSw.Start(token);
-                        succeeded = true;
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"SW recording cancelled for {camera.Ip}");
-                        succeeded = true; // 正常な停止として扱う
-                    }
-                    catch (Exception swEx)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"SW recording failed for {camera.Ip}: {swEx}");
-                        // エラー時は短い待ちで再試行ループへ
-                        try { await Task.Delay(TimeSpan.FromSeconds(5), token).ContinueWith(_ => { }); } catch { }
-                    }
+                    // ハードウェアエンコードが失敗した場合は、エラーログを出力して次回再試行
+                    try { await Task.Delay(TimeSpan.FromSeconds(10), token).ContinueWith(_ => { }); } catch { }
                 }
 
                 // 録画完了後、フォルダ内のファイル数を管理
